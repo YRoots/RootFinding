@@ -332,6 +332,9 @@ def _solve(funcs, a, b, verbose, returnBoundingBoxes, exact, minBoundingInterval
             polys[i] = MultiPower(coeff, clean_zeros=False).to_cheb() if isPower else coeff
             errs[i] = polynomialInputError(coeff, a, b, isPower)
             if not unit_box:
+                #errs[i] already grows with the box. The rounding transformCheb adds for the transform
+                #itself does not yet, so on boxes wider than [-1,1] it is understated: see the TODO in
+                #ChebyshevSubdivisionSolver.getTransformationError.
                 polys[i], errs[i] = ChebyshevSubdivisionSolver.transformCheb(polys[i], alphas, betas, errs[i], exact)
         else:
             polys[i], errs[i] = ChebyshevApproximator.chebApproximate(funcs[i],a,b)
