@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 import yroots as yr
-from yroots.Combined_Solver import relativeRoundingError, solve
+from yroots.Combined_Solver import _normalizedCoefficients, polynomialInputError, solve
 
 
 def sorted_rows(array):
@@ -251,21 +251,89 @@ def test_polynomial_input_is_solved_at_any_scale(scale, kind, box):
     assert np.allclose(sorted_rows(roots), TWO_CURVES_ROOTS, atol=1e-10)
 
 
-def test_the_polynomial_input_error_is_relative_to_the_coefficients():
-    """The error is macheps times the size of the coefficients, so it scales with them."""
-    coeff = np.array([[0.5, -3.0], [2.0, 0.25]])
-    macheps = 2 ** -52
+UNIT = (np.array([-1., -1.]), np.array([1., 1.]))
 
-    assert relativeRoundingError(coeff) == macheps * 5.75
-    for scale in [1e8, 1e-30]:
-        assert np.isclose(relativeRoundingError(scale * coeff), scale * relativeRoundingError(coeff))
+
+def test_normalizing_is_exact_and_brings_coefficients_to_order_1():
+    """Dividing by a power of two loses nothing, so scaled copies of a polynomial normalize to the
+    same coefficients, down to subnormal ones whose error used to underflow to 0."""
+    coeff = np.array([[0.5, -3.0], [2.0, 0.25]])
+    normalized = _normalizedCoefficients(yr.MultiCheb(coeff))
+    assert 0.5 <= np.max(np.abs(normalized)) < 1
+    for scale in [2.**40, 2.**-60, 2.**-1030]:
+        assert np.array_equal(_normalizedCoefficients(yr.MultiCheb(scale*coeff)), normalized)
+    assert polynomialInputError(_normalizedCoefficients(yr.MultiCheb(1e-310*coeff)), *UNIT, power=False) > 0
 
 
 def test_the_zero_polynomial_keeps_a_nonzero_error():
     """A relative error of exactly 0 made solve report no roots for a polynomial that is
     zero everywhere, which is worse than the loud failure it has otherwise (see
     test_known_failures.py), so the zero polynomial keeps the fixed macheps."""
-    assert relativeRoundingError(np.zeros((3, 3))) == 2 ** -52
+    assert polynomialInputError(np.zeros((3, 3)), *UNIT, power=False) == 2 ** -52
+    assert polynomialInputError(np.zeros((3, 3)), *UNIT, power=True) == 2 ** -52
+
+
+def test_chebyshev_input_error_on_the_unit_box_is_macheps_times_the_coefficients():
+    coeff = np.array([[0.5, -0.375], [0.25, 0.125]])
+    assert polynomialInputError(coeff, *UNIT, power=False) == 2 ** -52 * 1.25
+
+
+def test_power_input_error_is_measured_from_the_power_coefficients():
+    """Review of PR 324: the error of MultiPower input was taken from its Chebyshev coefficients,
+    after the conversion that does the rounding. T_20 is one Chebyshev coefficient but its power
+    coefficients are far larger, and each conversion step rounds relative to them."""
+    power = np.polynomial.chebyshev.cheb2poly(np.eye(21)[20])
+    normalized = _normalizedCoefficients(yr.MultiPower(power))
+    cheb = yr.MultiPower(normalized).to_cheb()
+    error = polynomialInputError(normalized, np.array([-1.]), np.array([1.]), power=True)
+    assert error == 2 ** -52 * np.sum((1 + np.arange(21)) * np.abs(normalized))
+    assert error > 1e5 * 2 ** -52 * np.sum(np.abs(cheb))
+
+
+@pytest.mark.parametrize("bound", [2., 10.])
+def test_input_error_grows_with_the_basis_outside_the_unit_box(bound):
+    """Review of PR 324: macheps times the coefficients only bounds the error on [-1,1]^n. On
+    [-R,R] a coefficient of T_k moves the polynomial by up to T_k(R), one of x^k by R^k."""
+    a, b = np.array([-bound]), np.array([bound])
+    T20 = np.eye(21)[20] / 2
+    assert np.isclose(polynomialInputError(T20, a, b, power=False),
+                      2 ** -52 * 0.5 * np.polynomial.chebyshev.chebval(bound, np.eye(21)[20]))
+    x20 = np.eye(21)[20] / 2
+    assert np.isclose(polynomialInputError(x20, a, b, power=True), 2 ** -52 * 0.5 * 21 * bound ** 20)
+
+
+def test_input_error_does_not_grow_on_boxes_inside_the_unit_box():
+    coeff = np.array([0.5, 0.25, -0.125])
+    for power in (False, True):
+        assert (polynomialInputError(coeff, np.array([-0.5]), np.array([0.9]), power)
+                == polynomialInputError(coeff, np.array([-1.]), np.array([1.]), power))
+
+
+def test_roots_that_cannot_be_resolved_are_reported():
+    """Review of PR 324: a degree 31 polynomial with roots k/2 on [-10,10] came back with 13 of
+    its 31 roots and no warning. In double precision the roots in the middle are below the
+    rounding error, so the solver cannot separate them. It now says which box they are in."""
+    import warnings
+    poly = yr.MultiPower(np.polynomial.polynomial.polyfromroots(np.arange(-15, 16) / 2).reshape(-1, 1))
+    y = yr.MultiPower(np.array([[0., 1.]]))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        solve([poly, y], [-10, -1], [10, 1])
+    unresolved = [str(w.message) for w in caught if "Could not narrow" in str(w.message)]
+    assert len(unresolved) == 1
+    assert unresolved[0].splitlines()[0].endswith("(1e-05):")
+    assert caught[[str(w.message) for w in caught].index(unresolved[0])].filename == __file__
+
+
+def test_well_resolved_roots_raise_no_unresolved_warning():
+    import warnings
+    poly = yr.MultiPower(np.polynomial.polynomial.polyfromroots(np.arange(-9, 10) * 1.).reshape(-1, 1))
+    y = yr.MultiPower(np.array([[0., 1.]]))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        roots = solve([poly, y], [-10, -1], [10, 1])
+    assert len(roots) == 19
+    assert not any("Could not narrow" in str(w.message) for w in caught)
 
 
 def singular_4d_system(scale=1):

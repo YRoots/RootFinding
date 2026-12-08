@@ -12,19 +12,106 @@ def _printRootCount(numRoots):
     finish_string = '\n' + f"Found {numRoots} roots"
     print((finish_string if numRoots != 1 else finish_string[:-1]),end='\n\n')
 
-def relativeRoundingError(coeff, macheps=2**-52):
-    """Bound the error of a polynomial given exactly as coefficients: rounding in those coefficients.
+def _normalizedCoefficients(poly):
+    """Returns poly's coefficients divided by the power of two that puts the largest in [0.5, 1).
 
-    Each coefficient is off by at most macheps times its own size, so the polynomial is off by at most
-    macheps times the sum of their sizes anywhere on [-1,1]^n. A fixed macheps instead is only right
-    when the coefficients are of order 1: scale them down and it becomes a large fraction of them --
-    about 2% at 1e-14, more than all of them from 1e-16 down -- and the solver no longer finishes.
+    Dividing by a power of two is exact, so the polynomial keeps its roots and every coefficient
+    keeps its digits. It brings coefficients of any size to order 1, where a bound of macheps
+    times their size can neither swamp them nor underflow to 0.
 
-    The identically zero polynomial keeps the fixed macheps. Its relative error is 0, which makes the
-    solver report no roots for a polynomial that vanishes everywhere.
+    Parameters
+    ----------
+    poly : MultiPower or MultiCheb
+        The polynomial to normalize.
+
+    Returns
+    -------
+    coeff : numpy array
+        The normalized coefficients, as floats. The zero polynomial is returned unchanged.
     """
-    absSum = np.sum(np.abs(coeff))
-    return macheps*absSum if absSum > 0 else macheps
+    coeff = np.asarray(poly.coeff, dtype=float)
+    largest = np.max(np.abs(coeff))
+    if largest == 0 or not np.isfinite(largest):
+        return coeff
+    #ldexp scales by 2**-e directly, which stays exact for subnormal coefficients, where forming
+    #2.**-e first would overflow.
+    return np.ldexp(coeff, -np.frexp(largest)[1])
+
+def _basisGrowth(shape, a, b, chebyshev):
+    """How large each basis term of a coefficient tensor of the given shape gets on the box [a,b].
+
+    On [-1,1] every Chebyshev polynomial and every power of x is at most 1 in absolute value.
+    Outside it they grow: for |x| <= R with R >= 1, |T_k(x)| <= T_k(R) = cosh(k arccosh R) and
+    |x^k| <= R^k. R is taken per dimension as max(1, |a_i|, |b_i|).
+
+    Parameters
+    ----------
+    shape : tuple of int
+        The shape of the coefficient tensor.
+    a, b : numpy array
+        The lower and upper bounds of the box in each dimension.
+    chebyshev : bool
+        True for the Chebyshev basis, False for the power basis.
+
+    Returns
+    -------
+    growth : numpy array
+        The bound for each term, with the given shape. It is 1 everywhere when the box lies in [-1,1]^n.
+    """
+    R = np.maximum(1., np.maximum(np.abs(a), np.abs(b)))
+    factors = []
+    for n, r in zip(shape, R):
+        k = np.arange(n)
+        with np.errstate(over='ignore'):
+            factors.append(np.cosh(k*np.arccosh(r)) if chebyshev else r**k)
+    return functools.reduce(np.multiply.outer, factors)
+
+def polynomialInputError(coeff, a, b, power, macheps=2**-52):
+    """Bounds the error of a polynomial given as coefficients, anywhere on the box [a,b].
+
+    The polynomial is exact, so its error is rounding: in the coefficients themselves and, for the
+    power basis, in their conversion to the Chebyshev basis. Both are measured from the
+    coefficients the user gave, since the conversion's own result can be far smaller than its
+    rounding: in Chebyshev form T_20 is one coefficient of 1, in power form its coefficients sum
+    to 2.3e7.
+
+    - Chebyshev coefficient c_k is off by at most macheps*|c_k|, which on the box moves the
+      polynomial by at most macheps*|c_k|*|T_k(R)|.
+    - Converting the power term c_k x^k rounds about |k| times (|k| the total degree), each time by
+      macheps relative to positive partial sums of the term. Those sums, weighted by T_j(R), add up
+      to R^k, so the term contributes at most about macheps*(1 + |k|)*|c_k|*R^k on the box.
+
+    The identically zero polynomial gets macheps. A relative error of exactly 0 made solve report
+    no roots for a polynomial that vanishes everywhere.
+
+    Parameters
+    ----------
+    coeff : numpy array
+        The coefficients, ideally normalized by _normalizedCoefficients.
+    a, b : numpy array
+        The lower and upper bounds of the search box in each dimension.
+    power : bool
+        True for power-basis (MultiPower) coefficients, False for Chebyshev (MultiCheb) ones.
+    macheps : float
+        Machine epsilon.
+
+    Returns
+    -------
+    error : float
+        The bound. It is inf when the growth on the box overflows.
+    """
+    absCoeff = np.abs(coeff)
+    if not absCoeff.any():
+        return macheps
+    growth = _basisGrowth(coeff.shape, a, b, chebyshev=not power)
+    if power:
+        totalDegree = functools.reduce(np.add.outer, [np.arange(n) for n in coeff.shape])
+        weights = 1 + totalDegree
+    else:
+        weights = 1
+    with np.errstate(over='ignore', invalid='ignore'):
+        error = macheps*np.sum(weights*absCoeff*growth)
+    return error if error > 0 else macheps
 
 def _warnDuplicateRoots(dupSets, stacklevel=1):
     """Warns once about every set of roots that could not be told apart from each other.
@@ -46,6 +133,35 @@ def _warnDuplicateRoots(dupSets, stacklevel=1):
     warnings.warn("The roots in each of the following sets might be duplicates of each other:\n"
                   + "\n".join(lines)
                   + "\nWe suggest you check the rank of the Jacobian at these points.",
+                  stacklevel=stacklevel+1)
+
+def _warnUnresolvedBoxes(boxes, minBoundingIntervalSize, stacklevel=1):
+    """Warns once about every box the solver returned without narrowing it to minBoundingIntervalSize.
+
+    The solver stops on a box when the error of the approximations is as large as the functions
+    themselves there, so it cannot tell where in the box the roots are. The roots it reports in
+    such a box are estimates: there may be more of them, merged into one, or the reported one
+    may be off by up to the box's width.
+
+    Parameters
+    ----------
+    boxes : list of numpy array
+        Each a (dim, 2) box in the original coordinates.
+    minBoundingIntervalSize : float
+        The size solve tried to narrow every box to.
+    stacklevel : int
+        Passed on to warnings.warn, counting from the caller of this function.
+    """
+    if len(boxes) == 0:
+        return
+    def formatBox(box):
+        return " x ".join(f"[{lo:.6g}, {hi:.6g}]" for lo, hi in box)
+    lines = [f"  Box {i+1}: " + formatBox(box) for i, box in enumerate(boxes)]
+    warnings.warn("Could not narrow the roots in the following boxes down to minBoundingIntervalSize "
+                  f"({minBoundingIntervalSize:g}):\n" + "\n".join(lines)
+                  + "\nThe error of the functions is as large as the functions themselves there, so roots "
+                  "in these boxes may be missing, merged or inaccurate. For polynomial input, a smaller "
+                  "search interval or a better conditioned form of the polynomial can help.",
                   stacklevel=stacklevel+1)
 
 def solve(funcs,a=-1,b=1, verbose = False, returnBoundingBoxes = False, exact=False, minBoundingIntervalSize=1e-5, max_cpu=1,
@@ -150,20 +266,31 @@ def solve(funcs,a=-1,b=1, verbose = False, returnBoundingBoxes = False, exact=Fa
     boundingBoxes : numpy array, optional
         Only returned when ``returnBoundingBoxes`` is True. The exact intervals (boxes) in
         which each root is bound to lie.
+
+    Warns
+    -----
+    UserWarning
+        Once per call, listing the sets of roots that might be duplicates of each other, and once
+        listing the boxes the solver could not narrow down to minBoundingIntervalSize because the
+        error of the functions is as large as the functions there. Roots in those boxes may be
+        missing, merged or inaccurate. For polynomial input that error includes the rounding of its
+        coefficients on the search interval, which outside [-1,1] grows with the degree.
     """
-    dupSets = []
+    dupSets, unresolvedBoxes = [], []
     result = _solve(funcs, a, b, verbose, returnBoundingBoxes, exact, minBoundingIntervalSize, max_cpu,
-                    parallel_depth, dupSets)
+                    parallel_depth, dupSets, unresolvedBoxes)
     #Warn once for the whole solve, pointing at the caller of solve.
     _warnDuplicateRoots(dupSets, stacklevel=2)
+    _warnUnresolvedBoxes(unresolvedBoxes, minBoundingIntervalSize, stacklevel=2)
     return result
 
 def _solve(funcs, a, b, verbose, returnBoundingBoxes, exact, minBoundingIntervalSize, max_cpu, parallel_depth,
-           dupSets):
+           dupSets, unresolvedBoxes):
     """The body of solve, which calls itself to re-solve on smaller intervals.
 
-    Takes the same arguments as solve, plus dupSets: the list that every call adds its sets of
-    possibly duplicate roots to, so that solve can warn about all of them once.
+    Takes the same arguments as solve, plus two lists that every call adds to, so that solve can
+    warn about all of them once: dupSets, the sets of possibly duplicate roots, and
+    unresolvedBoxes, the boxes that could not be narrowed to minBoundingIntervalSize.
     """
     # Ensure input functions and upper/lower bounds are valid
     if type(funcs) != list and type(funcs) != np.ndarray:
@@ -199,14 +326,11 @@ def _solve(funcs, a, b, verbose, returnBoundingBoxes, exact, minBoundingInterval
         betas = (b + a) / 2
 
     for i in range(dim):
-        if isinstance(funcs[i], MultiPower):
-            polys[i] = funcs[i].to_cheb()
-            errs[i] = relativeRoundingError(polys[i])
-            if not unit_box:
-                polys[i], errs[i] = ChebyshevSubdivisionSolver.transformCheb(polys[i], alphas, betas, errs[i], exact)
-        elif isinstance(funcs[i], MultiCheb):
-            polys[i] = funcs[i].coeff
-            errs[i] = relativeRoundingError(polys[i])
+        if isinstance(funcs[i], (MultiPower, MultiCheb)):
+            isPower = isinstance(funcs[i], MultiPower)
+            coeff = _normalizedCoefficients(funcs[i])
+            polys[i] = MultiPower(coeff, clean_zeros=False).to_cheb() if isPower else coeff
+            errs[i] = polynomialInputError(coeff, a, b, isPower)
             if not unit_box:
                 polys[i], errs[i] = ChebyshevSubdivisionSolver.transformCheb(polys[i], alphas, betas, errs[i], exact)
         else:
@@ -237,7 +361,7 @@ def _solve(funcs, a, b, verbose, returnBoundingBoxes, exact, minBoundingInterval
             if verbose:
                 print("Re-solving on:", newA, newB)
             roots, boxes = _solve(funcs, newA, newB, verbose, True, exact, minBoundingIntervalSize, max_cpu,
-                                  parallel_depth, dupSets)
+                                  parallel_depth, dupSets, unresolvedBoxes)
             if len(roots) != 0:
                 boundingBoxes.append(boxes)
                 yroots.append(roots)
@@ -271,7 +395,7 @@ def _solve(funcs, a, b, verbose, returnBoundingBoxes, exact, minBoundingInterval
             if verbose:
                 print("Re-solving on:", newA, newB)
             roots, boxes = _solve(funcs, newA, newB, verbose, True, exact, minBoundingIntervalSize, max_cpu,
-                                  parallel_depth, dupSets)
+                                  parallel_depth, dupSets, unresolvedBoxes)
             if len(roots) > 0:
                 entries.append((roots, boxes, False))
         else:
@@ -281,6 +405,11 @@ def _solve(funcs, a, b, verbose, returnBoundingBoxes, exact, minBoundingInterval
             #finalRoots and finalBoxes stay index-aligned. A box that could not separate the
             #roots inside it reports more than one, and each of them gets that same box.
             boxRoots = ChebyshevSubdivisionSolver.getRootsInInterval(box)
+            #Not re-solved, yet wider than minBoundingIntervalSize in some dimension: the solver
+            #stopped here because it could not tell where in the box the roots are. A box with
+            #several roots is already reported as a set of possible duplicates.
+            if len(boxRoots) == 1 and np.any(newB - newA > relMaxSize):
+                unresolvedBoxes.append(transformedBox)
             entries.append((ChebyshevApproximator.transform(np.array(boxRoots),a,b),
                             np.repeat(transformedBox[np.newaxis], len(boxRoots), axis=0), len(boxRoots) > 1))
 
