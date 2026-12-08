@@ -580,6 +580,38 @@ def test_duplicate_roots_are_listed_by_set(kwargs):
     assert not any("Might Have Duplicate Roots" in m for m in messages)
 
 
+def test_duplicate_warning_points_at_the_callers_line():
+    import warnings
+    funcs = [lambda x, y: (y - 2*x)*(y + 0.5*x), lambda x, y: x*(x**2 + y**2 - 1)]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        solve(funcs, -1, 1)
+    dup = [w for w in caught if "duplicates" in str(w.message)]
+    assert len(dup) == 1
+    assert dup[0].filename == __file__
+
+
+def test_solve_does_not_take_internal_arguments():
+    import inspect
+    assert all(not name.startswith("_") for name in inspect.signature(solve).parameters)
+
+
+def test_solveChebyshevSubdivision_still_warns_about_duplicates():
+    """Callers of solveChebyshevSubdivision get the duplicate warning by default; solve turns it
+    off because it lists the roots itself."""
+    import warnings
+    from yroots.ChebyshevApproximator import chebApproximate
+    from yroots.ChebyshevSubdivisionSolver import solveChebyshevSubdivision
+    funcs = [lambda x, y: (y - 2*x)*(y + 0.5*x), lambda x, y: x*(x**2 + y**2 - 1)]
+    approx = [chebApproximate(f, np.array([-1., -1.]), np.array([1., 1.])) for f in funcs]
+    Ms, errors = [M for M, _ in approx], np.array([e for _, e in approx])
+    for flag, expected in [({}, True), ({"warnDuplicates": False}, False)]:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            solveChebyshevSubdivision(Ms, errors, **flag)
+        assert any("Might Have Duplicate Roots" in str(w.message) for w in caught) == expected
+
+
 def test_simple_roots_raise_no_duplicate_warning():
     funcs = [lambda x, y: x - 0.3, lambda x, y: y + 0.2]
     roots, messages = _solve_recording_warnings(funcs, -1, 1)

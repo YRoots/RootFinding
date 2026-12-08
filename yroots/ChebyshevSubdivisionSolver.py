@@ -958,6 +958,9 @@ def boundingIntervalCore(A, consts, totalErrs, err, errors, finalStep, macheps):
         for j in range(dim):
             if abs(A[i,j]) > scaleVal:
                 scaleVal = abs(A[i,j])
+        if not np.isfinite(scaleVal):
+            #Without this the row would be divided by inf below and silently become 0s and NaNs.
+            raise ValueError("Non-finite linear term in boundingIntervalCore; the approximation has overflowed.")
         if scaleVal > 0:
             #A float exponent, not int(...): numba evaluates 2.**k for an integer k < -1022 as 0.0
             #rather than the subnormal power of two, and the divisions below then raise
@@ -1408,8 +1411,16 @@ def getSubdivisionDims(Ms,trackedInterval,level):
     -------
     allDims : numpy array
         The ith row gives the dimensions in which Ms[i] should be subdivided, in order.
+
+    Raises
+    ------
+    ValueError
+        If every dimension of the interval has width 0. Such an interval is a point and cannot be
+        split; solvePolyRecursive returns points before subdividing, so this should not happen.
     """
     dim = len(Ms)
+    if not (trackedInterval.dimSize() > 0).any():
+        raise ValueError(f"Cannot subdivide an interval of width 0 in every dimension: {trackedInterval.interval.tolist()}")
     dims_to_consider = np.arange(dim)
     collapsed = np.isclose(trackedInterval.interval[:,0], trackedInterval.interval[:,1])
     if collapsed.all():
@@ -2042,6 +2053,11 @@ def solvePolyRecursive(Ms, trackedInterval, errors, solverOptions, returnChildre
 
         lastSizes = newSizes
 
+    #Zooming can shrink the interval to a point, which cannot be subdivided. Stop there, as the
+    #isPoint check at the top of this function does for an interval that starts as a point.
+    if not should_stop and trackedInterval.isPoint():
+        should_stop = True
+
     #Stop rather than subdivide an interval no approximation can resolve. The final step treats
     #the approximations as exact and still has its own subdivision to separate close roots.
     if not should_stop and not trackedInterval.finalStep and isBelowResolution(Ms, errors):
@@ -2246,7 +2262,7 @@ def solvePoly(Ms, trackedInterval, errors, solverOptions):
     )
 
 def solveChebyshevSubdivision(Ms, errors, verbose = False, exact = False, constant_check = True, low_dim_quadratic_check = True,
-                              all_dim_quadratic_check = False, max_cpu=1, parallel_depth=0):
+                              all_dim_quadratic_check = False, max_cpu=1, parallel_depth=0, warnDuplicates=True):
     """Initiates shrinking and subdivision recursion and returns the roots and bounding boxes.
 
     Parameters
@@ -2272,6 +2288,9 @@ def solveChebyshevSubdivision(Ms, errors, verbose = False, exact = False, consta
     parallel_depth : int
         Defaults to 0. Subdivision depth at which child tasks start being pushed to the worker
         pool. Higher values keep work serial for longer before parallelizing.
+    warnDuplicates : bool
+        Defaults to True. Whether to warn when an interval might hold duplicate roots. solve passes
+        False, since it warns once itself, listing the roots in the coordinates of the search interval.
 
     Returns
     -------
@@ -2303,14 +2322,19 @@ def solveChebyshevSubdivision(Ms, errors, verbose = False, exact = False, consta
     b1, b2 = solvePoly(Ms, originalInterval, errors, solverOptions)
 
     boundingIntervals = b1 + b2
+    hasDupRoots = False
     hasExtraRoots = False
 
     for interval in boundingIntervals:
         interval.getFinalInterval()
         if interval.possibleExtraRoot:
             hasExtraRoots = True
+        if len(interval.possibleDuplicateRoots) > 0:
+            hasDupRoots = True
 
-    #Warn if extra roots. Duplicate roots are reported by solve, in the coordinates of the search interval.
+    #Warn if extra or duplicate roots
     if hasExtraRoots:
         warnings.warn(f"Might Have Extra Roots! See Bounding Boxes for details!")
+    if hasDupRoots and warnDuplicates:
+        warnings.warn(f"Might Have Duplicate Roots! See Bounding Boxes for details!")
     return boundingIntervals

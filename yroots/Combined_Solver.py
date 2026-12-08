@@ -26,13 +26,16 @@ def relativeRoundingError(coeff, macheps=2**-52):
     absSum = np.sum(np.abs(coeff))
     return macheps*absSum if absSum > 0 else macheps
 
-def _warnDuplicateRoots(dupSets):
+def _warnDuplicateRoots(dupSets, stacklevel=1):
     """Warns once about every set of roots that could not be told apart from each other.
 
     Parameters
     ----------
     dupSets : list of numpy array
         One (k, dim) array per bounding box that reports k > 1 roots, in the original coordinates.
+    stacklevel : int
+        Passed on to warnings.warn, counting from the caller of this function, so the warning
+        can point at the user's call to solve.
     """
     if len(dupSets) == 0:
         return
@@ -42,10 +45,11 @@ def _warnDuplicateRoots(dupSets):
              for i, roots in enumerate(dupSets)]
     warnings.warn("The roots in each of the following sets might be duplicates of each other:\n"
                   + "\n".join(lines)
-                  + "\nWe suggest you check the rank of the Jacobian at these points.")
+                  + "\nWe suggest you check the rank of the Jacobian at these points.",
+                  stacklevel=stacklevel+1)
 
 def solve(funcs,a=-1,b=1, verbose = False, returnBoundingBoxes = False, exact=False, minBoundingIntervalSize=1e-5, max_cpu=1,
-          parallel_depth=1, _dupSets=None):
+          parallel_depth=1):
     """Finds and returns the roots of a system of functions on the search interval [a,b].
 
     Generates an approximation for each function using Chebyshev polynomials on the interval given,
@@ -138,9 +142,6 @@ def solve(funcs,a=-1,b=1, verbose = False, returnBoundingBoxes = False, exact=Fa
     parallel_depth : int
         Defaults to 1. Subdivision depth at which child tasks start being pushed to the worker
         pool. Higher values keep work serial for longer before parallelizing.
-    _dupSets : list or None
-        Internal. Where the solves this one makes collect the sets of roots that might be duplicates, so
-        the call the user made warns about all of them once. None on that call.
 
     Returns
     -------
@@ -150,11 +151,20 @@ def solve(funcs,a=-1,b=1, verbose = False, returnBoundingBoxes = False, exact=Fa
         Only returned when ``returnBoundingBoxes`` is True. The exact intervals (boxes) in
         which each root is bound to lie.
     """
-    #Only the call the user made warns; the solves it makes again add their duplicate sets to its list.
-    isTopLevel = _dupSets is None
-    if isTopLevel:
-        _dupSets = []
+    dupSets = []
+    result = _solve(funcs, a, b, verbose, returnBoundingBoxes, exact, minBoundingIntervalSize, max_cpu,
+                    parallel_depth, dupSets)
+    #Warn once for the whole solve, pointing at the caller of solve.
+    _warnDuplicateRoots(dupSets, stacklevel=2)
+    return result
 
+def _solve(funcs, a, b, verbose, returnBoundingBoxes, exact, minBoundingIntervalSize, max_cpu, parallel_depth,
+           dupSets):
+    """The body of solve, which calls itself to re-solve on smaller intervals.
+
+    Takes the same arguments as solve, plus dupSets: the list that every call adds its sets of
+    possibly duplicate roots to, so that solve can warn about all of them once.
+    """
     # Ensure input functions and upper/lower bounds are valid
     if type(funcs) != list and type(funcs) != np.ndarray:
         funcs = [funcs]
@@ -176,7 +186,6 @@ def solve(funcs,a=-1,b=1, verbose = False, returnBoundingBoxes = False, exact=Fa
         raise ValueError(f"Invalid input: at least one lower bound is greater than the corresponding upper bound.")
     polys = np.array(funcs)
     errs = np.array([0.]*dim)
-    macheps = 2**-52
     unit_box = True
     # Check if original region is in the unit box
     if not np.allclose(a,-np.ones_like(a)) or not np.allclose(b,np.ones_like(b)):
@@ -209,7 +218,8 @@ def solve(funcs,a=-1,b=1, verbose = False, returnBoundingBoxes = False, exact=Fa
 
     #Solve the Chebyshev polynomial system
     boundingBoxes = ChebyshevSubdivisionSolver.solveChebyshevSubdivision(polys,errs,verbose,exact, constant_check=True,
-                low_dim_quadratic_check=True, all_dim_quadratic_check=False, max_cpu=max_cpu, parallel_depth=parallel_depth)
+                low_dim_quadratic_check=True, all_dim_quadratic_check=False, max_cpu=max_cpu, parallel_depth=parallel_depth,
+                warnDuplicates=False)
     
     #If the bounding box is the entire interval, subdivide it!
     usingSubdivision = np.all(b-a > minBoundingIntervalSize)
@@ -226,8 +236,8 @@ def solve(funcs,a=-1,b=1, verbose = False, returnBoundingBoxes = False, exact=Fa
             #Solve recursively
             if verbose:
                 print("Re-solving on:", newA, newB)
-            roots, boxes = solve(funcs, a=newA, b=newB, verbose=verbose, returnBoundingBoxes=True, exact=exact, minBoundingIntervalSize = minBoundingIntervalSize,
-                                 max_cpu=max_cpu, parallel_depth=parallel_depth, _dupSets=_dupSets)
+            roots, boxes = _solve(funcs, newA, newB, verbose, True, exact, minBoundingIntervalSize, max_cpu,
+                                  parallel_depth, dupSets)
             if len(roots) != 0:
                 boundingBoxes.append(boxes)
                 yroots.append(roots)
@@ -240,8 +250,6 @@ def solve(funcs,a=-1,b=1, verbose = False, returnBoundingBoxes = False, exact=Fa
             boundingBoxes = np.empty((0,dim,2))
         if verbose:
             _printRootCount(len(yroots))
-        if isTopLevel:
-            _warnDuplicateRoots(_dupSets)
         if returnBoundingBoxes:
             return yroots, boundingBoxes
         else:
@@ -262,8 +270,8 @@ def solve(funcs,a=-1,b=1, verbose = False, returnBoundingBoxes = False, exact=Fa
             #Re-solve this box
             if verbose:
                 print("Re-solving on:", newA, newB)
-            roots, boxes = solve(funcs, a=newA, b=newB, verbose=verbose, returnBoundingBoxes=True, exact=exact, minBoundingIntervalSize=minBoundingIntervalSize,
-                                 max_cpu=max_cpu, parallel_depth=parallel_depth, _dupSets=_dupSets)
+            roots, boxes = _solve(funcs, newA, newB, verbose, True, exact, minBoundingIntervalSize, max_cpu,
+                                  parallel_depth, dupSets)
             if len(roots) > 0:
                 entries.append((roots, boxes, False))
         else:
@@ -277,7 +285,7 @@ def solve(funcs,a=-1,b=1, verbose = False, returnBoundingBoxes = False, exact=Fa
                             np.repeat(transformedBox[np.newaxis], len(boxRoots), axis=0), len(boxRoots) > 1))
 
     #A box that could not separate its roots reports more than one.
-    _dupSets.extend(entry[0] for entry in entries if entry[2])
+    dupSets.extend(entry[0] for entry in entries if entry[2])
     finalRoots = [entry[0] for entry in entries]
     finalBoxes = [entry[1] for entry in entries]
     if len(finalBoxes) != 0:
@@ -292,8 +300,6 @@ def solve(funcs,a=-1,b=1, verbose = False, returnBoundingBoxes = False, exact=Fa
     # Find and return the roots (and, optionally, the bounding boxes)
     if verbose:
         _printRootCount(len(finalRoots))
-    if isTopLevel:
-        _warnDuplicateRoots(_dupSets)
     if returnBoundingBoxes:
         return finalRoots, finalBoxes
     else:

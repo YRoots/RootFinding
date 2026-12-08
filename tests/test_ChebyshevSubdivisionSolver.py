@@ -578,20 +578,72 @@ def test_getSubdivisionDims_keeps_a_dimension_that_can_still_be_split():
     is under np.isclose's 1e-8, so every dimension counted as degenerate and the loop kept
     the last one -- which has width exactly 0 -- while dropping dimension 1, the only one
     with any width left. The width filter then removed the last one too, and
-    getSubdivisionIntervals raised IndexError on the empty order. In the final step the
-    widest dimension is now kept instead.
+    getSubdivisionIntervals raised IndexError on the empty order. The widest dimension is now
+    kept when the last one has width exactly 0.
+
+    finalStep is False on purpose: the final step already kept the widest dimension before this
+    fix, so with finalStep True this test passes without it.
     """
     tracked = TrackedInterval(np.array([[6.59812861e-17, 6.59812871e-17],
                                         [-4.04323769e-09, 5.62986541e-09],
                                         [-4.47213595e-01, -4.47213595e-01],
                                         [-8.94427191e-01, -8.94427191e-01]]))
-    tracked.finalStep = True
+    tracked.finalStep = False
     Ms = [np.zeros((2, 3, 1, 1)), np.zeros((2, 3, 1, 1)), np.zeros((1, 1, 2, 2)), np.zeros((1, 1, 2, 2))]
 
     dims = getSubdivisionDims(Ms, tracked, 4)
 
     assert dims.shape == (4, 1)
     assert set(dims.flatten()) == {1}
+
+
+@pytest.mark.parametrize("finalStep", [False, True])
+@pytest.mark.parametrize("level", [0, 6])
+def test_getSubdivisionDims_refuses_an_interval_that_is_a_point(finalStep, level):
+    """An interval of width 0 in every dimension cannot be split. It used to come back with no
+    dimensions (or a dimension of width 0), and getSubdivisionIntervals then raised IndexError."""
+    tracked = TrackedInterval(np.array([[0.3, 0.3], [0.1, 0.1]]))
+    tracked.finalStep = finalStep
+    with pytest.raises(ValueError, match="width 0 in every dimension"):
+        getSubdivisionDims([np.zeros((3, 3)), np.zeros((3, 3))], tracked, level)
+
+
+def test_solvePolyRecursive_returns_an_interval_zoomed_to_a_point():
+    """Zooming can shrink an interval to a point. It is returned as a root, not subdivided.
+
+    The zoom is replaced by one that collapses the interval but leaves the polynomials varying, so
+    nothing else stops the solve: without the isPoint check it went on to subdivide the point.
+    """
+    tracked = TrackedInterval(np.array([[-1., 1.], [-1., 1.]]))
+    Ms = [linear_cheb(2, 0, 0.5), linear_cheb(2, 1, -0.25)]
+    def zoomToPoint(Ms, errors, trackedInterval, exact):
+        trackedInterval = trackedInterval.copy()
+        trackedInterval.interval = np.array([[0.5, 0.5], [-0.25, -0.25]])
+        return Ms, errors, trackedInterval, False, False
+    def mustNotSubdivide(*args):
+        raise AssertionError("subdivided an interval that is a point")
+    patches = {"zoomInOnIntervalIter": zoomToPoint, "getSubdivisionIntervals": mustNotSubdivide}
+    originals = {name: getattr(S, name) for name in patches}
+    for name, f in patches.items():
+        setattr(S, name, f)
+    try:
+        interior, exterior = S.solvePolyRecursive(Ms, tracked, np.array([1e-16, 1e-16]), SolverOptions())
+    finally:
+        for name, f in originals.items():
+            setattr(S, name, f)
+    boxes = interior + exterior
+    assert len(boxes) == 1
+    assert np.array_equal(boxes[0].interval, [[0.5, 0.5], [-0.25, -0.25]])
+
+
+def test_boundingIntervalCore_rejects_a_non_finite_linear_term():
+    """Row scaling used to divide the row by inf and carry on with 0s and NaNs."""
+    def inputs():
+        return (np.array([[np.inf, 0.0], [0.0, 1.0]]), np.array([0.0, 0.0]), np.array([0.0, 0.0]),
+                np.array([0.0, 0.0]), np.array([0.0, 0.0]), False, 2.0**-52)
+    for core in (boundingIntervalCore, boundingIntervalCore.py_func):
+        with pytest.raises(ValueError, match="Non-finite"):
+            core(*inputs())
 
 
 def test_getSubdivisionIntervals_covers_the_original_box():
